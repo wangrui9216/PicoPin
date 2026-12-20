@@ -1,0 +1,72 @@
+# PicoPin 便携配置文件模板
+# 复制本文件并重命名为 picopin.toml（放在 PicoPin.exe 同级目录）即可生效。
+# 修改保存后无需重启，或在托盘「设置...」窗口中可视化编辑并实时热重载。
+
+[hotkeys]
+# 支持 F1-F12 及组合键，例如 "F1"、"Ctrl+Shift+A"、"Alt+Q"；留空则不注册该热键
+capture = "F1"
+pin = "F3"
+history = "Shift+F3"
+
+[capture]
+# 鼠标悬停自动吸附窗口边界
+window_snap = true
+# C 键复制色值默认格式："hex" 或 "rgb"（截屏时按 Shift 可实时切换）
+color_format = "hex"
+
+[pin]
+# 贴图初始透明度（20 - 100）
+default_opacity = 100
+# 是否显示细边框（聚焦时高亮）
+show_border = true
+
+[history]
+# 低内存历史回溯：异步压缩为 PNG 写入同级 cache/history/，不占常驻内存
+enabled = true
+# 最大保留历史条数（超出自动清理最旧缓存）
+max_items = 30
+
+[ai]
+# 支持任意 OpenAI 兼容接口（云端或本地 Ollama / LM Studio）：
+#   DeepSeek (多模态识图): https://api.deepseek.com/v1          (模型: deepseek-flash；也兼容 deepseek-chat / deepseek-reasoner 自动 OCR 桥接)
+#   Gemini (OpenAI 兼容): https://generativelanguage.googleapis.com/v1beta/openai
+#   OpenAI:               https://api.openai.com/v1
+#   通义千问 Qwen-VL:     https://dashscope.aliyuncs.com/compatible-mode/v1
+#   本地 Ollama:          http://localhost:11434/v1
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+# 本地 Ollama 可留空或填 "ollama"
+api_key = ""
+model = "gemini-2.5-flash"
+# 代理地址（留空则自动遵循 Windows 系统代理；本地 localhost 自动直连）
+proxy = ""
+# 请求超时（秒）
+timeout_secs = 60
+# 上传前图片最大边长限制（默认 1920 可将 4K 大图响应提速 2-3 倍并省 Token；设为 0 则传原图）
+max_image_side = 1920
+# 截图一键翻译目标语言（默认将任意语言翻译为 "中文"，可设为 "English"、"日本語" 等）
+translate_lang = "中文"
+
+[[ai.presets]]
+id = "smart"
+name = "智能解析"
+prompt = "请简洁准确地分析这张截图的核心内容：如果是文字请保留结构提取，如果是代码或报错请说明原因并给出修复方案，如果是表格请转为 Markdown 表格，如果是数学公式请输出标准 LaTeX。"
+
+[[ai.presets]]
+id = "latex"
+name = "公式→LaTeX"
+prompt = "请精准识别截图中的所有数学公式，直接输出干净标准的 LaTeX 代码（独立公式使用 $$...$$），不要多余解释。"
+
+[[ai.presets]]
+id = "table"
+name = "表格→MD"
+prompt = "请精准识别截图中的表格结构与合并单元格，直接输出标准 Markdown 表格，不要多余说明。"
+
+[[ai.presets]]
+id = "debug"
+name = "报错诊断"
+prompt = "请识别截图中的代码或终端报错，用中文简洁输出：1) 报错根因；2) 具体修复方案或可直接复制的修复命令。"
+
+[[ai.presets]]
+id = "translate"
+name = "中英互译"
+prompt = "请识别截图中的文字并高质量翻译（英文译为自然流畅的中文，中文译为地道英文），尽量保留原有排版结构。"

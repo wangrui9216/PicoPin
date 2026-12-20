@@ -1,0 +1,24 @@
+# Local self-contained Rust toolchain & Cargo cache (kept inside workspace, off C: drive)
+/.rust/
+
+# Rust build outputs & local release packages
+/target/
+/dist/
+
+# Portable local config & runtime cache (protect user API keys!)
+picopin.toml
+**/picopin.toml
+/cache/
+/logs/
+
+# Local IDE workspace overrides
+/.vscode/
+
+# Executables, debug symbols & logs
+*.exe
+*.pdb
+*.log
+
+# OS noise
+.DS_Store
+Thumbs.db
