@@ -134,7 +134,8 @@ struct LongShotState {
     capture_excluded: bool,
     screen_rect: Rect,
     monitor_bounds: RECT,
-    tail_extra_px: i32,
+    /// Signed tail adjustment along active axis: `> 0` extends past edge, `< 0` trims inward.
+    tail_offset_px: i32,
     dpi: u32,
     capture_surface: DibSurface,
     stitcher: ScrollStitcher,
@@ -286,7 +287,15 @@ impl LongShotState {
         self.stitcher.effective_axis() == LockedAxis::Horizontal
     }
 
-    fn max_tail_extra_px(&self) -> i32 {
+    fn min_tail_offset_px(&self) -> i32 {
+        if self.is_horizontal_mode() {
+            -(self.screen_rect.width - 24).max(0)
+        } else {
+            -(self.screen_rect.height - 24).max(0)
+        }
+    }
+
+    fn max_tail_offset_px(&self) -> i32 {
         if self.is_horizontal_mode() {
             (self.monitor_bounds.right - self.screen_rect.right()).max(0)
         } else {
@@ -296,16 +305,16 @@ impl LongShotState {
 
     fn sync_frame_and_grip_geometry(&self) {
         let horiz = self.is_horizontal_mode();
-        let extra = self.tail_extra_px.max(0);
+        let offset = self.tail_offset_px;
         let (fw, fh) = if horiz {
             (
-                self.screen_rect.width + extra + FRAME_BORDER_PX * 2,
+                (self.screen_rect.width + offset).max(24) + FRAME_BORDER_PX * 2,
                 self.screen_rect.height + FRAME_BORDER_PX * 2,
             )
         } else {
             (
                 self.screen_rect.width + FRAME_BORDER_PX * 2,
-                self.screen_rect.height + extra + FRAME_BORDER_PX * 2,
+                (self.screen_rect.height + offset).max(24) + FRAME_BORDER_PX * 2,
             )
         };
         unsafe {
@@ -327,7 +336,7 @@ impl LongShotState {
                     self.monitor_bounds,
                     self.dpi,
                     horiz,
-                    extra,
+                    offset,
                 );
                 let _ = SetWindowPos(
                     self.grip_hwnd,
@@ -342,7 +351,7 @@ impl LongShotState {
                     self.grip_hwnd,
                     WM_GRIP_SYNC,
                     WPARAM(usize::from(horiz)),
-                    LPARAM(extra as isize),
+                    LPARAM(offset as isize),
                 );
             }
         }
@@ -363,8 +372,10 @@ impl LongShotState {
     }
 
     fn reset_tail_extension(&mut self) {
-        let had_tail = self.tail_extra_px > 0 || self.stitcher.manual_tail_len() > 0;
-        self.tail_extra_px = 0;
+        let had_tail = self.tail_offset_px != 0
+            || self.stitcher.manual_tail_len() > 0
+            || self.stitcher.manual_tail_trim() > 0;
+        self.tail_offset_px = 0;
         self.stitcher.set_manual_tail_extension(None);
         if had_tail {
             self.refresh_preview();
@@ -372,33 +383,39 @@ impl LongShotState {
         self.sync_frame_and_grip_geometry();
     }
 
-    fn apply_manual_tail_drag(&mut self, hud_hwnd: HWND, phase: usize, raw_extra: i32) -> i32 {
+    fn apply_manual_tail_drag(&mut self, hud_hwnd: HWND, phase: usize, raw_offset: i32) -> i32 {
         if self.finished || self.auto_scroll {
-            return self.tail_extra_px;
+            return self.tail_offset_px;
         }
-        let max_extra = self.max_tail_extra_px();
-        let new_extra = raw_extra.clamp(0, max_extra);
-        if phase == 0 && new_extra == self.tail_extra_px {
-            return self.tail_extra_px;
+        let min_offset = self.min_tail_offset_px();
+        let max_offset = self.max_tail_offset_px();
+        let new_offset = raw_offset.clamp(min_offset, max_offset);
+        if phase == 0 && new_offset == self.tail_offset_px {
+            return self.tail_offset_px;
         }
 
-        self.tail_extra_px = new_extra;
+        self.tail_offset_px = new_offset;
         self.sync_frame_and_grip_geometry();
 
-        if new_extra == 0 {
+        if new_offset == 0 {
             self.stitcher.set_manual_tail_extension(None);
             self.status_text = if self.is_horizontal_mode() {
-                "已还原选区右边界 · 拖右侧手柄可补偿页尾".to_string()
+                "已还原右边界 · 左拖裁切 / 右拖扩展页尾".to_string()
             } else {
-                "已还原选区底边界 · 拖下方手柄可补偿页尾".to_string()
+                "已还原底边界 · 上拖裁切 / 下拖扩展页尾".to_string()
             };
             self.status_tone = StatusTone::Info;
+        } else if new_offset < 0 {
+            let trim = (-new_offset) as u32;
+            self.stitcher.set_manual_tail_trim(trim);
+            self.status_text = format!("✓ 已裁切页尾 -{trim}px · 拖回可无损恢复");
+            self.status_tone = StatusTone::Success;
         } else {
             let tail_rect = if self.is_horizontal_mode() {
                 Rect::new(
                     self.screen_rect.right(),
                     self.screen_rect.y,
-                    new_extra,
+                    new_offset,
                     self.screen_rect.height,
                 )
             } else {
@@ -406,7 +423,7 @@ impl LongShotState {
                     self.screen_rect.x,
                     self.screen_rect.bottom(),
                     self.screen_rect.width,
-                    new_extra,
+                    new_offset,
                 )
             };
 
@@ -437,7 +454,7 @@ impl LongShotState {
 
             if let Ok(tail_bmp) = captured {
                 self.stitcher.set_manual_tail_extension(Some(tail_bmp));
-                self.status_text = format!("✓ 已补偿页尾 +{new_extra}px · 拖回可无损缩减");
+                self.status_text = format!("✓ 已扩展页尾 +{new_offset}px · 拖回可裁切");
                 self.status_tone = StatusTone::Success;
             }
         }
@@ -446,7 +463,7 @@ impl LongShotState {
         unsafe {
             let _ = InvalidateRect(hud_hwnd, None, false);
         }
-        self.tail_extra_px
+        self.tail_offset_px
     }
 
     fn stop_auto_scroll(&mut self) {
@@ -600,8 +617,8 @@ impl LongShotState {
             }
         }
 
-        if !self.auto_scroll && self.tail_extra_px > 0 {
-            // Preserve the user's manual tail extension until they finish, reset, or resume scroll.
+        if !self.auto_scroll && self.tail_offset_px != 0 {
+            // Preserve the user's manual tail extension/trim until they finish, reset, or resume scroll.
             return;
         }
 
@@ -749,7 +766,7 @@ impl LongShotState {
             return;
         }
         self.stop_auto_scroll();
-        self.tail_extra_px = 0;
+        self.tail_offset_px = 0;
         self.stitcher.set_manual_tail_extension(None);
         if self.stitcher.stitched_frame_count() > 1 {
             // Switching between Vertical and Horizontal after stitching resets cleanly to fresh frame
@@ -1318,7 +1335,7 @@ pub fn open_longshot_session(controller_hwnd: HWND, screen_rect: Rect) -> Result
         capture_excluded,
         screen_rect,
         monitor_bounds,
-        tail_extra_px: 0,
+        tail_offset_px: 0,
         dpi,
         capture_surface,
         stitcher,
@@ -1666,20 +1683,43 @@ fn paint_grip(hdc: windows::Win32::Graphics::Gdi::HDC, grip: &GripState, w: i32,
         return;
     };
     let u = grip.dpi.max(96) as f32 / 96.0;
-    let active = grip.dragging || grip.current_extra > 0;
+    let is_trimming = grip.current_extra < 0;
+    let is_extending = grip.current_extra > 0;
     let (fill, border, text_col) = if grip.dragging {
-        (
-            Rgba::rgb(2, 132, 199),
-            Rgba::rgb(3, 105, 161),
-            rgb(255, 255, 255),
-        )
+        if is_trimming {
+            (
+                Rgba::rgb(217, 119, 6),
+                Rgba::rgb(180, 83, 9),
+                rgb(255, 255, 255),
+            )
+        } else {
+            (
+                Rgba::rgb(2, 132, 199),
+                Rgba::rgb(3, 105, 161),
+                rgb(255, 255, 255),
+            )
+        }
     } else if grip.hovered {
+        if is_trimming {
+            (
+                Rgba::rgb(254, 243, 199),
+                Rgba::rgb(217, 119, 6),
+                rgb(180, 83, 9),
+            )
+        } else {
+            (
+                Rgba::rgb(224, 242, 254),
+                Rgba::rgb(2, 132, 199),
+                rgb(3, 105, 161),
+            )
+        }
+    } else if is_trimming {
         (
-            Rgba::rgb(224, 242, 254),
-            Rgba::rgb(2, 132, 199),
-            rgb(3, 105, 161),
+            Rgba::rgb(255, 251, 235),
+            Rgba::rgb(245, 158, 11),
+            rgb(180, 83, 9),
         )
-    } else if active {
+    } else if is_extending {
         (
             Rgba::rgb(240, 249, 255),
             Rgba::rgb(14, 165, 233),
@@ -1700,6 +1740,8 @@ fn paint_grip(hdc: windows::Win32::Graphics::Gdi::HDC, grip: &GripState, w: i32,
             // Subtle tactile grab bars above & below the ⇄ symbol
             let bar_col = if grip.dragging {
                 Rgba::new(255, 255, 255, 180)
+            } else if is_trimming {
+                Rgba::new(217, 119, 6, 145)
             } else {
                 Rgba::new(2, 132, 199, 130)
             };
@@ -1714,9 +1756,11 @@ fn paint_grip(hdc: windows::Win32::Graphics::Gdi::HDC, grip: &GripState, w: i32,
     let label = if grip.horizontal {
         "⇄".to_string()
     } else if grip.current_extra > 0 {
-        format!("⇅ 页尾 +{}px", grip.current_extra)
+        format!("⇅ 扩展 +{}px", grip.current_extra)
+    } else if grip.current_extra < 0 {
+        format!("⇅ 裁切 -{}px", -grip.current_extra)
     } else {
-        "⇅ 拖动补偿页尾".to_string()
+        "⇅ 拖动调整页尾".to_string()
     };
 
     unsafe {

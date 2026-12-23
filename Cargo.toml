@@ -1,6 +1,6 @@
 [package]
 name = "picopin"
-version = "0.3.7"
+version = "0.3.8"
 edition = "2024"
 description = "Ultra-lightweight Rust screenshot, screen pinning, and AI visual analysis tool"
 license = "MIT"

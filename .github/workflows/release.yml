@@ -1,0 +1,74 @@
+name: Release PicoPin
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.3.8)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        shell: pwsh
+        run: cargo test --locked
+
+      - name: Build LTO release executable
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item -Force target/release/picopin.exe release-assets/PicoPin.exe
+          $hash = (Get-FileHash -Algorithm SHA256 release-assets/PicoPin.exe).Hash.ToLowerInvariant()
+          "$hash  PicoPin.exe" | Set-Content -Encoding ascii release-assets/SHA256SUMS.txt
+          Get-Item release-assets/PicoPin.exe | Select-Object Name, Length
+          Get-Content release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.tag }}"
+          } else {
+            "${{ github.ref_name }}"
+          }
+          $sizeMb = [math]::Round((Get-Item release-assets/PicoPin.exe).Length / 1MB, 2)
+          $sha = ((Get-Content release-assets/SHA256SUMS.txt) -split '\s+')[0]
+          $template = @'
+## PicoPin __TAG__ (Windows x64 便携版)
+
+- 单文件免安装：下载 `PicoPin.exe` 后双击即可运行（约 **__SIZE__ MB**，静默待机私有内存约 **1.5 MB**）。
+- 配置 AI 接口（DeepSeek / Gemini / OpenAI / 通义千问 / 本地 Ollama）：运行后右键系统托盘图标 -> **「设置...」** 即可可视化配置并热重载。
+- SHA-256: `__SHA__`
+
+> [!NOTE]
+> 由于开源个人项目暂未购买商业代码签名证书，Windows SmartScreen 首次运行时可能会提示「Windows 已保护你的电脑」，点击 **「更多信息」->「仍要运行」** 即可。
+'@
+          $notes = $template.Replace('__TAG__', $tag).Replace('__SIZE__', "$sizeMb").Replace('__SHA__', $sha)
+          Set-Content -Path release-assets/NOTES.md -Value $notes -Encoding utf8
+          gh release create $tag `
+            release-assets/PicoPin.exe `
+            release-assets/SHA256SUMS.txt `
+            --title "PicoPin $tag" `
+            --notes-file release-assets/NOTES.md `
+            --generate-notes

@@ -60,6 +60,8 @@ pub struct ScrollStitcher {
     tail: Option<Strip>,
     /// Reversible user-dragged tail/footer compensation strip appended strictly after the stitched body.
     manual_tail_extension: Option<Bitmap>,
+    /// Reversible user-dragged tail/footer trim amount (pixels removed from the end of the stitched body).
+    manual_tail_trim: u32,
     /// Current stitched total dimension along the active axis.
     stitched_frames: usize,
 }
@@ -90,6 +92,7 @@ impl ScrollStitcher {
             strips: Vec::new(),
             tail: None,
             manual_tail_extension: None,
+            manual_tail_trim: 0,
             stitched_frames: 1,
         }
     }
@@ -113,9 +116,15 @@ impl ScrollStitcher {
         }
     }
 
+    /// Pixels currently trimmed reversibly from the trailing end of the stitched canvas.
+    pub fn manual_tail_trim(&self) -> u32 {
+        self.manual_tail_trim
+    }
+
     /// Replaces or clears the reversible manual tail/footer compensation region appended after
     /// scrolling stops. Passing `None` clears the extension with zero duplication.
     pub fn set_manual_tail_extension(&mut self, ext: Option<Bitmap>) {
+        self.manual_tail_trim = 0;
         let Some(bmp) = ext else {
             self.manual_tail_extension = None;
             return;
@@ -161,6 +170,18 @@ impl ScrollStitcher {
         }
     }
 
+    /// Reversibly trims `trim_px` pixels off the bottom (vertical) or right (horizontal) end of the
+    /// stitched screenshot without losing underlying stitched frames. Passing `0` restores full length.
+    pub fn set_manual_tail_trim(&mut self, trim_px: u32) {
+        self.manual_tail_extension = None;
+        let (base_w, base_h) = self.stitched_base_dimensions();
+        let max_trim = match self.effective_axis() {
+            LockedAxis::Horizontal => base_w.saturating_sub(24),
+            LockedAxis::Vertical => base_h.saturating_sub(24),
+        };
+        self.manual_tail_trim = trim_px.min(max_trim);
+    }
+
     fn stitched_base_dimensions(&self) -> (u32, u32) {
         match self.effective_axis() {
             LockedAxis::Horizontal => {
@@ -199,6 +220,7 @@ impl ScrollStitcher {
         self.axis_pref = pref;
         if self.strips.is_empty() {
             self.manual_tail_extension = None;
+            self.manual_tail_trim = 0;
             self.locked_axis = match pref {
                 ScrollAxis::Auto => None,
                 ScrollAxis::Vertical => Some(LockedAxis::Vertical),
@@ -219,13 +241,23 @@ impl ScrollStitcher {
     }
 
     /// Returns the current `(width, height)` of the stitched long screenshot in pixels
-    /// (including any live manual tail compensation extension).
+    /// (including any live manual tail extension or trim).
     pub fn current_dimensions(&self) -> (u32, u32) {
         let (base_w, base_h) = self.stitched_base_dimensions();
         let ext_len = self.manual_tail_len();
         match self.effective_axis() {
-            LockedAxis::Horizontal => (base_w + ext_len, base_h),
-            LockedAxis::Vertical => (base_w, base_h + ext_len),
+            LockedAxis::Horizontal => (
+                (base_w + ext_len)
+                    .saturating_sub(self.manual_tail_trim)
+                    .max(1),
+                base_h,
+            ),
+            LockedAxis::Vertical => (
+                base_w,
+                (base_h + ext_len)
+                    .saturating_sub(self.manual_tail_trim)
+                    .max(1),
+            ),
         }
     }
 
@@ -310,6 +342,7 @@ impl ScrollStitcher {
                 };
                 self.last_frame = curr;
                 self.manual_tail_extension = None;
+                self.manual_tail_trim = 0;
                 self.stitched_frames += 1;
                 StitchResult::Stitched {
                     delta_px: added,
@@ -338,6 +371,7 @@ impl ScrollStitcher {
                 };
                 self.last_frame = curr;
                 self.manual_tail_extension = None;
+                self.manual_tail_trim = 0;
                 self.stitched_frames += 1;
                 StitchResult::Stitched {
                     delta_px: added,
@@ -349,7 +383,10 @@ impl ScrollStitcher {
 
     /// Assembles the complete stitched long screenshot into a single opaque 32-bit BGRA `Bitmap`.
     pub fn finalize(&self) -> Bitmap {
-        if self.strips.is_empty() && self.manual_tail_extension.is_none() {
+        if self.strips.is_empty()
+            && self.manual_tail_extension.is_none()
+            && self.manual_tail_trim == 0
+        {
             return self.first_frame.clone();
         }
         let (total_w, total_h) = self.current_dimensions();
@@ -358,72 +395,98 @@ impl ScrollStitcher {
                 let dst_stride = (total_w as usize) * 4;
                 let mut out = vec![0u8; dst_stride * (total_h as usize)];
                 let mut cursor_x = 0usize;
+                let mut remaining = total_w as usize;
 
                 if self.strips.is_empty() {
-                    blit_columns(
-                        &mut out,
-                        dst_stride,
-                        cursor_x,
-                        &self.first_frame.bgra,
-                        self.frame_w as usize,
-                        self.frame_w as usize,
-                        self.frame_h as usize,
-                    );
-                    cursor_x += self.frame_w as usize;
+                    let take = (self.frame_w as usize).min(remaining);
+                    if take > 0 {
+                        blit_columns(
+                            &mut out,
+                            dst_stride,
+                            cursor_x,
+                            &self.first_frame.bgra,
+                            self.frame_w as usize,
+                            take,
+                            self.frame_h as usize,
+                        );
+                        cursor_x += take;
+                        remaining -= take;
+                    }
                 } else {
-                    // 1. Copy base columns `0..base_cut` from first_frame
-                    let base_w = self.base_cut.min(self.frame_w) as usize;
-                    blit_columns(
-                        &mut out,
-                        dst_stride,
-                        cursor_x,
-                        &self.first_frame.bgra,
-                        self.frame_w as usize,
-                        base_w,
-                        self.frame_h as usize,
-                    );
-                    cursor_x += base_w;
+                    // 1. Copy base columns `0..base_cut` from first_frame (capped by `remaining`)
+                    let base_w = (self.base_cut.min(self.frame_w) as usize).min(remaining);
+                    if base_w > 0 {
+                        blit_columns(
+                            &mut out,
+                            dst_stride,
+                            cursor_x,
+                            &self.first_frame.bgra,
+                            self.frame_w as usize,
+                            base_w,
+                            self.frame_h as usize,
+                        );
+                        cursor_x += base_w;
+                        remaining -= base_w;
+                    }
 
                     // 2. Append stitched horizontal strips
                     for strip in &self.strips {
-                        blit_columns(
-                            &mut out,
-                            dst_stride,
-                            cursor_x,
-                            &strip.bgra,
-                            strip.width as usize,
-                            strip.width as usize,
-                            self.frame_h as usize,
-                        );
-                        cursor_x += strip.width as usize;
+                        if remaining == 0 {
+                            break;
+                        }
+                        let take = (strip.width as usize).min(remaining);
+                        if take > 0 {
+                            blit_columns(
+                                &mut out,
+                                dst_stride,
+                                cursor_x,
+                                &strip.bgra,
+                                strip.width as usize,
+                                take,
+                                self.frame_h as usize,
+                            );
+                            cursor_x += take;
+                            remaining -= take;
+                        }
                     }
 
-                    // 3. Append trailing sticky right chrome once (if present)
-                    if let Some(ref tail) = self.tail {
-                        blit_columns(
-                            &mut out,
-                            dst_stride,
-                            cursor_x,
-                            &tail.bgra,
-                            tail.width as usize,
-                            tail.width as usize,
-                            self.frame_h as usize,
-                        );
-                        cursor_x += tail.width as usize;
+                    // 3. Append trailing sticky right chrome once (if present & untrimmed)
+                    if remaining > 0
+                        && let Some(ref tail) = self.tail
+                    {
+                        let take = (tail.width as usize).min(remaining);
+                        if take > 0 {
+                            blit_columns(
+                                &mut out,
+                                dst_stride,
+                                cursor_x,
+                                &tail.bgra,
+                                tail.width as usize,
+                                take,
+                                self.frame_h as usize,
+                            );
+                            cursor_x += take;
+                            remaining -= take;
+                        }
                     }
                 }
 
                 // 4. Append user's manual right-edge tail compensation (if present)
-                if let Some(ref ext) = self.manual_tail_extension {
-                    blit_columns(
-                        &mut out,
-                        dst_stride,
-                        cursor_x,
-                        &ext.bgra,
-                        ext.width as usize,
-                        ext.width as usize,
-                        self.frame_h as usize,
-                    );
+                if remaining > 0
+                    && let Some(ref ext) = self.manual_tail_extension
+                {
+                    let take = (ext.width as usize).min(remaining);
+                    if take > 0 {
+                        blit_columns(
+                            &mut out,
+                            dst_stride,
+                            cursor_x,
+                            &ext.bgra,
+                            ext.width as usize,
+                            take,
+                            self.frame_h as usize,
+                        );
+                    }
                 }
 
                 Bitmap::new(total_w, total_h, out).unwrap_or_else(|| self.first_frame.clone())
@@ -431,22 +494,39 @@ impl ScrollStitcher {
             LockedAxis::Vertical => {
                 let row_bytes = (self.frame_w as usize) * 4;
                 let mut out = Vec::with_capacity(row_bytes * (total_h as usize));
+                let mut remaining = total_h as usize;
 
                 if self.strips.is_empty() {
-                    out.extend_from_slice(&self.first_frame.bgra);
+                    let take = (self.frame_h as usize).min(remaining);
+                    out.extend_from_slice(&self.first_frame.bgra[..take * row_bytes]);
+                    remaining -= take;
                 } else {
-                    let base_h = self.base_cut.min(self.frame_h) as usize;
+                    let base_h = (self.base_cut.min(self.frame_h) as usize).min(remaining);
                     out.extend_from_slice(&self.first_frame.bgra[..base_h * row_bytes]);
+                    remaining -= base_h;
+
                     for strip in &self.strips {
-                        out.extend_from_slice(&strip.bgra);
+                        if remaining == 0 {
+                            break;
+                        }
+                        let take = (strip.height as usize).min(remaining);
+                        out.extend_from_slice(&strip.bgra[..take * row_bytes]);
+                        remaining -= take;
                     }
-                    if let Some(ref tail) = self.tail {
-                        out.extend_from_slice(&tail.bgra);
+                    if remaining > 0
+                        && let Some(ref tail) = self.tail
+                    {
+                        let take = (tail.height as usize).min(remaining);
+                        out.extend_from_slice(&tail.bgra[..take * row_bytes]);
+                        remaining -= take;
                     }
                 }
 
-                if let Some(ref ext) = self.manual_tail_extension {
-                    out.extend_from_slice(&ext.bgra);
+                if remaining > 0
+                    && let Some(ref ext) = self.manual_tail_extension
+                {
+                    let take = (ext.height as usize).min(remaining);
+                    out.extend_from_slice(&ext.bgra[..take * row_bytes]);
                 }
 
                 Bitmap::new(total_w, total_h, out).unwrap_or_else(|| self.first_frame.clone())
@@ -1306,7 +1386,26 @@ mod tests {
         assert_eq!(v_stitch.manual_tail_len(), 0);
         assert_eq!(v_stitch.current_dimensions(), (200, 340));
 
-        // 2. Horizontal canvas + right-edge manual tail extension (even before any scrolling!)
+        // Drag tail UP above original bottom edge to trim -140px (cuts across strip into base!)
+        v_stitch.set_manual_tail_trim(140);
+        assert_eq!(v_stitch.manual_tail_trim(), 140);
+        assert_eq!(v_stitch.current_dimensions(), (200, 200));
+        assert_eq!(
+            v_stitch.finalize().bgra,
+            page.crop(Rect::new(0, 0, 200, 200)).unwrap().bgra
+        );
+        let trimmed_prev = v_stitch.render_preview(100, 200);
+        assert!(trimmed_prev.width > 0 && trimmed_prev.height > 0);
+
+        // Drag back down to 0px -> losslessly restores full 340px stitched image!
+        v_stitch.set_manual_tail_trim(0);
+        assert_eq!(v_stitch.current_dimensions(), (200, 340));
+        assert_eq!(
+            v_stitch.finalize().bgra,
+            page.crop(Rect::new(0, 0, 200, 340)).unwrap().bgra
+        );
+
+        // 2. Horizontal canvas + right-edge manual extend AND leftward trim
         let wide = make_patterned_canvas(500, 160);
         let hf0 = wide.crop(Rect::new(0, 0, 220, 160)).unwrap();
         let mut h_stitch = ScrollStitcher::new(hf0, ScrollAxis::Horizontal);
@@ -1317,7 +1416,14 @@ mod tests {
             h_stitch.finalize().bgra,
             wide.crop(Rect::new(0, 0, 310, 160)).unwrap().bgra
         );
-        h_stitch.set_manual_tail_extension(None);
+        // Drag leftward past original right edge to trim -60px -> exact 160px width
+        h_stitch.set_manual_tail_trim(60);
+        assert_eq!(h_stitch.current_dimensions(), (160, 160));
+        assert_eq!(
+            h_stitch.finalize().bgra,
+            wide.crop(Rect::new(0, 0, 160, 160)).unwrap().bgra
+        );
+        h_stitch.set_manual_tail_trim(0);
         assert_eq!(h_stitch.current_dimensions(), (220, 160));
     }
 }
