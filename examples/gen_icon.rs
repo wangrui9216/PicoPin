@@ -1,10 +1,11 @@
-//! Pure-Rust 8×8 supersampled analytical SDF icon generator for PicoPin Logo Option B
-//! ("Space-Gray Geometric P-Pin").
+//! Pure-Rust 8×8 supersampled analytical SDF icon generator for PicoPin Logo V2
+//! ("Swiss Geometric Monogram P").
 //!
-//! Generates a multi-resolution 32-bit RGBA `assets/picopin.ico` containing:
-//! - `16×16`, `20×20`, `24×24` (optically tuned high-contrast tray layers for 100%/125%/150% DPI)
-//! - `32×32`, `48×48`, `64×64` (crisp uncompressed 32-bit RGBA + AND-mask DIB frames)
-//! - `256×256` (lossless RGBA PNG-compressed Vista/Win11 high-res frame)
+//! Generates:
+//! - `assets/picopin.ico`: multi-resolution 32-bit RGBA icon containing
+//!   `16×16`, `20×20`, `24×24`, `32×32`, `48×48`, `64×64` (uncompressed 32-bit DIB + AND mask)
+//!   and `256×256` (lossless PNG-compressed Vista/Win11 frame).
+//! - `assets/logo.png`: razor-sharp `512×512` transparent RGBA PNG for GitHub README & docs.
 
 use std::fs;
 use std::io::Cursor;
@@ -130,16 +131,13 @@ fn sd_polygon(px: f32, py: f32, verts: &[(f32, f32)]) -> f32 {
     if inside { -d } else { d }
 }
 
-/// Exact SDF to the geometric "P" folded loop ribbon (in 0..256 design coordinates):
-/// Top arm `(x_left..arc_cx)` at `y_top`, right 180° semicircular arc centered at `(arc_cx, arc_cy)`
-/// with centerline radius `arc_r`, and bottom arm `(x_bot_left..arc_cx)` at `y_bot`,
-/// with flat vertical end-caps at `x_left` and `x_bot_left`.
-#[allow(clippy::too_many_arguments)]
-fn sd_p_ribbon(
+/// Exact SDF to the Swiss interlocking "P" right lobe (in `0..256` coordinates):
+/// flat vertical left cut at `x_left`, top & bottom arms extending to `arc_cx`,
+/// closed by a crisp 180° semicircular annulus centered at `(arc_cx, arc_cy)`.
+fn sd_swiss_lobe(
     px: f32,
     py: f32,
     x_left: f32,
-    x_bot_left: f32,
     arc_cx: f32,
     arc_cy: f32,
     arc_r: f32,
@@ -148,22 +146,15 @@ fn sd_p_ribbon(
     let y_top = arc_cy - arc_r;
     let y_bot = arc_cy + arc_r;
 
-    // 1. Top horizontal rectangle: [x_left, arc_cx] x [y_top - half_t, y_top + half_t]
-    let top_cx = (x_left + arc_cx) * 0.5;
-    let top_hx = (arc_cx - x_left) * 0.5;
-    let d_top = sd_rounded_box(px, py, top_cx, y_top, top_hx, half_t, 0.0);
+    let arm_cx = (x_left + arc_cx) * 0.5;
+    let arm_hx = (arc_cx - x_left) * 0.5;
+    let d_top = sd_rounded_box(px, py, arm_cx, y_top, arm_hx, half_t, 0.0);
+    let d_bot = sd_rounded_box(px, py, arm_cx, y_bot, arm_hx, half_t, 0.0);
 
-    // 2. Bottom horizontal rectangle: [x_bot_left, arc_cx] x [y_bot - half_t, y_bot + half_t]
-    let bot_cx = (x_bot_left + arc_cx) * 0.5;
-    let bot_hx = (arc_cx - x_bot_left) * 0.5;
-    let d_bot = sd_rounded_box(px, py, bot_cx, y_bot, bot_hx, half_t, 0.0);
-
-    // 3. Right semicircular ring: x >= arc_cx, annulus around (arc_cx, arc_cy) with radius `arc_r` and half-width `half_t`
     let d_arc = if px >= arc_cx {
         let r = (px - arc_cx).hypot(py - arc_cy);
         (r - arc_r).abs() - half_t
     } else {
-        // Distance to the two vertical cut faces at x = arc_cx
         let d_cap_top = sd_segment(px, py, arc_cx, y_top - half_t, arc_cx, y_top + half_t);
         let d_cap_bot = sd_segment(px, py, arc_cx, y_bot - half_t, arc_cx, y_bot + half_t);
         d_cap_top.min(d_cap_bot)
@@ -172,226 +163,116 @@ fn sd_p_ribbon(
     d_top.min(d_bot).min(d_arc)
 }
 
-/// Exact SDF to the vertical pin stem + rounded top head + sharp tapered needle tip.
-#[allow(clippy::too_many_arguments)]
-fn sd_pin_stem(
-    px: f32,
-    py: f32,
-    x0: f32,
-    x1: f32,
-    y_top: f32,
-    y_shoulder: f32,
-    y_tip: f32,
-    top_r: f32,
-) -> f32 {
-    let cx = (x0 + x1) * 0.5;
-    let hx = (x1 - x0) * 0.5;
-    // Top rounded-corner cap box covering [y_top .. y_top + top_r * 2.5]
-    let cap_h = (top_r * 1.4).max(14.0);
-    let d_top_cap = sd_rounded_box(px, py, cx, y_top + cap_h, hx, cap_h, top_r);
-
-    // Lower body + tapered needle pentagon from `y_top + top_r` down to `y_tip`
-    let body_top = y_top + top_r;
-    let verts = [
-        (x0, body_top),
-        (x1, body_top),
-        (x1, y_shoulder),
-        (cx, y_tip),
-        (x0, y_shoulder),
-    ];
-    let d_body = sd_polygon(px, py, &verts);
-    d_top_cap.min(d_body)
-}
-
-/// Smooth 4-point AI star SDF (matching `M cx (cy-r) Q cx cy (cx+r) cy ...`).
-fn sd_four_point_star(px: f32, py: f32, cx: f32, cy: f32, r: f32) -> f32 {
-    let ax = (px - cx).abs() / r;
-    let ay = (py - cy).abs() / r;
-    // Implicit astroid curve: ax^0.60 + ay^0.60 = 1.0
-    let f = ax.powf(0.60) + ay.powf(0.60) - 1.0;
-    f * r * 0.55
-}
-
-/// Evaluates a single sample at `(px, py)` in `0..256` space, using `aa_px` (1 target pixel width
-/// in `256`-space = `256.0 / size as f32`) for analytical edge anti-aliasing.
-fn sample_logo_b(px: f32, py: f32, size: u32) -> (f32, f32, f32, f32) {
+/// Evaluates a single sub-pixel sample at `(px, py)` in `0..256` Swiss design space.
+/// Optically tuned for `16×16` / `20×20` / `24×24` Windows tray clarity as well as `512×512` display.
+fn sample_swiss_monogram(px: f32, py: f32, size: u32) -> (f32, f32, f32, f32) {
     let small_tray = size <= 20;
     let medium_tray = size == 24;
     let mut out = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
 
-    // Outer squircle parameters (slightly fuller silhouette at 16-24px tray sizes!)
+    // 1. Squircle housing geometry (slightly fuller fill on tiny tray icons)
     let (sq_margin, sq_radius) = if small_tray {
-        (10.0, 58.0)
+        (8.0, 56.0)
     } else if medium_tray {
-        (13.0, 56.0)
+        (11.0, 56.0)
     } else {
-        (16.0, 54.0)
+        (14.0, 55.0)
     };
     let sq_half = 128.0 - sq_margin;
 
-    // 1. Subtle ambient drop shadow under squircle (for >= 32px desktop/taskbar icons)
+    // Subtle grounded shadow only on desktop/large icon sizes (`>= 32px`)
     if size >= 32 {
-        let d_sh = sd_rounded_box(px, py - 3.5, 128.0, 128.0, sq_half, sq_half, sq_radius);
-        if d_sh < 10.0 {
-            let t = (1.0 - (d_sh.max(0.0) / 10.0)).clamp(0.0, 1.0);
-            blend_over(&mut out, RgbaF::rgba(0, 0, 0, 0.26), t * t);
+        let d_sh = sd_rounded_box(px, py - 3.0, 128.0, 128.0, sq_half, sq_half, sq_radius);
+        if d_sh < 9.0 {
+            let t = (1.0 - (d_sh.max(0.0) / 9.0)).clamp(0.0, 1.0);
+            blend_over(&mut out, RgbaF::rgba(0, 0, 0, 0.24), t * t);
         }
     }
 
-    // 2. Space-Gray squircle base (`#2B303C -> #1B1E26 -> #101218`)
+    // 2. Matte Obsidian-Navy Squircle (`#18202E -> #111621 -> #0C1018`)
     let d_bg = sd_rounded_box(px, py, 128.0, 128.0, sq_half, sq_half, sq_radius);
-    if d_bg < 1.5 {
-        let cov = if d_bg <= 0.0 { 1.0 } else { 0.0 };
-        if cov > 0.0 {
-            let t_bg = linear_t(px, py, 20.0, 12.0, 236.0, 244.0);
-            let bg_col = gradient_3(
-                RgbaF::rgb(45, 51, 64),
-                RgbaF::rgb(27, 30, 38),
-                0.55,
-                RgbaF::rgb(16, 18, 24),
-                t_bg,
-            );
-            blend_over(&mut out, bg_col, 1.0);
+    if d_bg <= 0.0 {
+        let t_bg = linear_t(px, py, 24.0, 14.0, 232.0, 242.0);
+        let bg_col = gradient_3(
+            RgbaF::rgb(26, 34, 48),
+            RgbaF::rgb(17, 22, 33),
+            0.52,
+            RgbaF::rgb(11, 15, 23),
+            t_bg,
+        );
+        blend_over(&mut out, bg_col, 1.0);
 
-            // Inner metallic specular rim (`#CBD5E1` top-left -> `#64748B` bottom-right)
-            let rim_thick = if small_tray {
-                10.0
-            } else if medium_tray {
-                6.5
+        // Restrained architectural hairline inner rim (brightest along top bevel)
+        let rim_thick = if small_tray {
+            7.5
+        } else if medium_tray {
+            5.0
+        } else {
+            2.6
+        };
+        let rim_d = (d_bg + rim_thick * 0.6).abs() - rim_thick * 0.5;
+        if rim_d <= 0.0 {
+            let top_factor = linear_t(px, py, 128.0, 14.0, 128.0, 242.0);
+            let rim_alpha = if small_tray {
+                lerp(0.42, 0.22, top_factor)
             } else {
-                4.2
+                lerp(0.32, 0.12, top_factor)
             };
-            let rim_d = (d_bg + rim_thick * 0.65).abs() - rim_thick * 0.5;
-            if rim_d <= 0.0 {
-                let rim_alpha = if small_tray {
-                    lerp(0.55, 0.34, t_bg)
-                } else {
-                    lerp(0.36, 0.16, t_bg)
-                };
-                let rim_col = lerp_color(
-                    RgbaF::rgba(203, 213, 225, rim_alpha),
-                    RgbaF::rgba(148, 163, 184, rim_alpha),
-                    t_bg,
-                );
-                blend_over(&mut out, rim_col, 1.0);
-            }
+            blend_over(&mut out, RgbaF::rgba(148, 163, 184, rim_alpha), 1.0);
+        }
 
-            // 3. Precision crop corner L-ticks (shown on >= 32px icons, with clean breathing gap around stem)
-            if size >= 32 {
-                let d_tl = sd_segment(px, py, 50.0, 76.0, 50.0, 50.0)
-                    .min(sd_segment(px, py, 50.0, 50.0, 71.0, 50.0))
-                    - 4.0;
-                let d_tr = sd_segment(px, py, 185.0, 50.0, 206.0, 50.0)
-                    .min(sd_segment(px, py, 206.0, 50.0, 206.0, 76.0))
-                    - 4.0;
-                if d_tl.min(d_tr) <= 0.0 {
-                    blend_over(&mut out, RgbaF::rgba(56, 189, 248, 0.58), 1.0);
-                }
-            }
-
-            // 4. Geometric "P" folded glass ribbon (`#67E8F9 -> #0EA5E9 -> #2563EB`)
-            let (p_x_left, p_x_bot, arc_cx, arc_cy, arc_r, p_half_t) = if small_tray {
-                (92.0, 108.0, 152.0, 108.0, 34.0, 19.0)
+        // 3. Swiss Monogram "P" geometry (optically adjusted for tray vs display sizes)
+        let (stem_x0, stem_x1, gap_w, top_y, cut_y, tip_y, arc_cx, arc_r, half_t, dot_half) =
+            if small_tray {
+                (70.0, 105.0, 9.0, 44.0, 173.0, 208.0, 134.0, 40.5, 18.0, 8.0)
             } else if medium_tray {
-                (94.0, 110.0, 151.0, 109.0, 32.5, 17.5)
+                (73.0, 106.0, 8.0, 47.0, 173.0, 206.0, 133.0, 39.0, 16.5, 7.5)
             } else {
-                (96.0, 112.0, 151.0, 109.0, 31.0, 16.0)
+                (76.0, 108.0, 7.0, 50.0, 174.0, 206.0, 132.0, 37.5, 15.5, 7.0)
             };
 
-            // Soft drop shadow beneath P-ribbon
-            let d_p_sh = sd_p_ribbon(
+        let lobe_x_left = stem_x1 + gap_w;
+        let arc_cy = top_y + arc_r + half_t;
+
+        // 3a. Optical-white vertical pin blade with exact 45° bottom needle cut
+        let stem_verts = [
+            (stem_x0, top_y),
+            (stem_x1, top_y),
+            (stem_x1, tip_y),
+            (stem_x0, cut_y),
+        ];
+        if sd_polygon(px, py, &stem_verts) <= 0.0 {
+            let ts = linear_t(px, py, stem_x0, top_y, stem_x1, tip_y);
+            let white = lerp_color(RgbaF::rgb(255, 255, 255), RgbaF::rgb(241, 245, 249), ts);
+            blend_over(&mut out, white, 1.0);
+        }
+
+        // 3b. Interlocking electric-cyan upper-right geometric lobe
+        if sd_swiss_lobe(px, py, lobe_x_left, arc_cx, arc_cy, arc_r, half_t) <= 0.0 {
+            let tc = linear_t(
                 px,
-                py - 4.0,
-                p_x_left,
-                p_x_bot,
-                arc_cx,
-                arc_cy,
-                arc_r,
-                p_half_t + 2.0,
+                py,
+                lobe_x_left,
+                top_y,
+                arc_cx + arc_r + half_t,
+                arc_cy + arc_r,
             );
-            if d_p_sh <= 0.0 {
-                blend_over(&mut out, RgbaF::rgba(0, 0, 0, 0.28), 1.0);
-            }
+            let cyan = lerp_color(RgbaF::rgb(56, 189, 248), RgbaF::rgb(14, 165, 233), tc);
+            blend_over(&mut out, cyan, 1.0);
+        }
 
-            let d_p = sd_p_ribbon(px, py, p_x_left, p_x_bot, arc_cx, arc_cy, arc_r, p_half_t);
-            if d_p <= 0.0 {
-                let tp = linear_t(px, py, 72.0, 54.0, 196.0, 156.0);
-                let p_col = gradient_3(
-                    RgbaF::rgb(103, 232, 249),
-                    RgbaF::rgb(14, 165, 233),
-                    0.52,
-                    RgbaF::rgb(37, 99, 235),
-                    tp,
-                );
-                blend_over(&mut out, p_col, 1.0);
-
-                // Subtle contact shadow cast by vertical white pin stem onto the P-ribbon
-                let stem_right = if small_tray { 116.0 } else { 114.0 };
-                if px >= stem_right && px <= stem_right + 12.0 {
-                    let s_t = 1.0 - ((px - stem_right) / 12.0);
-                    blend_over(&mut out, RgbaF::rgba(12, 22, 44, 0.30 * s_t), 1.0);
-                }
-            }
-
-            // 5. Vertical Silver-White Pin Stem + Needle Tip (`#FFFFFF -> #BAE6FD -> #38BDF8`)
-            let (st_x0, st_x1, st_top, st_sh, st_tip, st_r) = if small_tray {
-                (76.0, 116.0, 48.0, 178.0, 222.0, 11.0)
-            } else if medium_tray {
-                (80.0, 115.0, 49.0, 176.0, 215.0, 11.0)
-            } else {
-                (82.0, 114.0, 50.0, 176.0, 212.0, 11.0)
-            };
-
-            let d_st_sh = sd_pin_stem(
-                px - 2.0,
-                py - 4.0,
-                st_x0,
-                st_x1,
-                st_top,
-                st_sh,
-                st_tip,
-                st_r,
-            );
-            if d_st_sh <= 0.0 {
-                blend_over(&mut out, RgbaF::rgba(0, 0, 0, 0.32), 1.0);
-            }
-
-            let d_stem = sd_pin_stem(px, py, st_x0, st_x1, st_top, st_sh, st_tip, st_r);
-            if d_stem <= 0.0 {
-                let ts = linear_t(px, py, 88.0, 56.0, 112.0, 212.0);
-                let stem_col = if small_tray {
-                    lerp_color(RgbaF::rgb(255, 255, 255), RgbaF::rgb(224, 242, 254), ts)
-                } else {
-                    gradient_3(
-                        RgbaF::rgb(255, 255, 255),
-                        RgbaF::rgb(204, 238, 254),
-                        0.72,
-                        RgbaF::rgb(86, 200, 250),
-                        ts,
-                    )
-                };
-                blend_over(&mut out, stem_col, 1.0);
-            }
-
-            // 6. AI 4-point star sparkle in bottom-right (`>= 24px`)
-            if size >= 24 {
-                let star_r = if medium_tray { 19.0 } else { 16.5 };
-                let d_star = sd_four_point_star(px, py, 180.0, 186.0, star_r);
-                if d_star <= 0.0 {
-                    let core = ((-d_star) / (star_r * 0.45)).clamp(0.0, 1.0);
-                    let star_col =
-                        lerp_color(RgbaF::rgb(56, 189, 248), RgbaF::rgb(186, 230, 253), core);
-                    blend_over(&mut out, star_col, 1.0);
-                }
-            }
+        // 3c. Single crisp electric-cyan locked pixel square inside the counter-space
+        let dot_cx = (lobe_x_left + (arc_cx + arc_r - half_t)) * 0.5 - 3.0;
+        let d_dot = sd_rounded_box(px, py, dot_cx, arc_cy, dot_half, dot_half, 0.0);
+        if d_dot <= 0.0 {
+            blend_over(&mut out, RgbaF::rgb(56, 189, 248), 1.0);
         }
     }
 
     out
 }
 
-/// Renders an exact `size × size` straight-alpha RGBA8 buffer using `8×8` stratified supersampling
-/// (64 sub-pixel samples per output pixel for ultra-clean curves and thin hairlines at every DPI).
+/// Renders an exact `size × size` straight-alpha RGBA8 buffer using `8×8` stratified supersampling.
 fn render_rgba_icon(size: u32) -> Vec<u8> {
     const SS: u32 = 8;
     let inv_ss = 1.0 / (SS as f32);
@@ -411,7 +292,7 @@ fn render_rgba_icon(size: u32) -> Vec<u8> {
                 let py = ((y as f32) + ((sy as f32) + 0.5) * inv_ss) * scale_256;
                 for sx in 0..SS {
                     let px = ((x as f32) + ((sx as f32) + 0.5) * inv_ss) * scale_256;
-                    let (pr, pg, pb, a) = sample_logo_b(px, py, size);
+                    let (pr, pg, pb, a) = sample_swiss_monogram(px, py, size);
                     sum_pr += pr;
                     sum_pg += pg;
                     sum_pb += pb;
@@ -496,16 +377,13 @@ fn encode_ico_dib_frame(size: u32, rgba: &[u8]) -> Vec<u8> {
     buf
 }
 
-fn build_multi_size_ico(sizes: &[u32]) -> (Vec<u8>, Vec<u8>) {
+fn build_multi_size_ico(sizes: &[u32]) -> Vec<u8> {
     let mut payloads: Vec<(u32, Vec<u8>)> = Vec::with_capacity(sizes.len());
-    let mut png_256 = Vec::new();
 
     for &sz in sizes {
         let rgba = render_rgba_icon(sz);
         let bytes = if sz >= 256 {
-            let p = encode_rgba_png(sz, &rgba);
-            png_256 = p.clone();
-            p
+            encode_rgba_png(sz, &rgba)
         } else {
             encode_ico_dib_frame(sz, &rgba)
         };
@@ -540,26 +418,33 @@ fn build_multi_size_ico(sizes: &[u32]) -> (Vec<u8>, Vec<u8>) {
         ico.extend_from_slice(&bytes);
     }
 
-    (ico, png_256)
+    ico
 }
 
 fn main() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let ico_path = root.join("assets").join("picopin.ico");
+    let logo_png_path = root.join("assets").join("logo.png");
     let sizes = [16, 20, 24, 32, 48, 64, 256];
 
-    let (ico_bytes, png_256) = build_multi_size_ico(&sizes);
+    let ico_bytes = build_multi_size_ico(&sizes);
     fs::write(&ico_path, &ico_bytes).expect("failed to write assets/picopin.ico");
 
+    let rgba_512 = render_rgba_icon(512);
+    let png_512 = encode_rgba_png(512, &rgba_512);
+    fs::write(&logo_png_path, &png_512).expect("failed to write assets/logo.png");
+
     if let Some(preview_arg) = std::env::args().nth(1) {
-        fs::write(&preview_arg, &png_256).expect("failed to write preview png");
+        fs::write(&preview_arg, &png_512).expect("failed to write preview png");
     }
 
     println!(
-        "Generated {} ({} bytes, {} layers: {:?})",
+        "Generated {} ({} bytes, {} layers: {:?}) and {} ({} bytes)",
         ico_path.display(),
         ico_bytes.len(),
         sizes.len(),
-        sizes
+        sizes,
+        logo_png_path.display(),
+        png_512.len()
     );
 }
